@@ -16,55 +16,14 @@ concurrency:
   group: release-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
+env:
+  # Grows with every push. It restarts if this file is renamed.
+  VERSION: v0.${{ github.run_number }}.0
+
 jobs:
-  prepare:
-    if: github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-slim
-
-    outputs:
-      skip: ${{ steps.prepare.outputs.skip }}
-      tag: ${{ steps.prepare.outputs.tag }}
-      sha: ${{ steps.prepare.outputs.sha }}
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.workflow_run.head_sha }}
-
-      - name: Determine release tag
-        id: prepare
-        run: |
-          set -euo pipefail
-          git fetch --tags --force
-
-          sha="${{ github.event.workflow_run.head_sha }}"
-          existing_tag="$(git tag --points-at "$sha" | grep -E '^v[0-9]+$' | head -n 1 || true)"
-          if [[ -n "$existing_tag" ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "tag=$existing_tag" >> "$GITHUB_OUTPUT"
-            echo "sha=$sha" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          max_tag=0
-          while IFS= read -r tag; do
-            [[ "$tag" =~ ^v([0-9]+)$ ]] || continue
-            number="${BASH_REMATCH[1]}"
-            if (( number > max_tag )); then
-              max_tag="$number"
-            fi
-          done < <(git tag --list 'v*')
-
-          next_tag="v$((max_tag + 1))"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "tag=$next_tag" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: prepare
-    if: needs.prepare.outputs.skip == 'false'
+    # A pull request from a fork's main branch also gets here, and must not reach the secrets.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-24.04-arm
 
     strategy:
@@ -76,6 +35,8 @@ jobs:
           - goos: linux
             goarch: arm64
           - goos: darwin
+            goarch: amd64
+          - goos: darwin
             goarch: arm64
           - goos: windows
             goarch: amd64
@@ -86,7 +47,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -113,15 +74,14 @@ jobs:
           path: dist/*
 
   build-android:
-    needs: prepare
-    if: needs.prepare.outputs.skip == 'false'
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -179,12 +139,11 @@ jobs:
         env:
           ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_CODE: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          ver_num="${RELEASE_TAG#v}"
           tmp="$(mktemp)"
-          jq --arg v "${ver_num}.0.0" --argjson code "${ver_num}" \
+          jq --arg v "${VERSION#v}" --argjson code "$VERSION_CODE" \
             '.version = $v | .android.versionCode = $code' mygo.json > "$tmp"
           mv "$tmp" mygo.json
 
@@ -216,10 +175,8 @@ jobs:
 
   publish:
     needs:
-      - prepare
       - build
       - build-android
-    if: needs.prepare.outputs.skip == 'false'
     runs-on: ubuntu-slim
 
     steps:
@@ -236,8 +193,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "${{ needs.prepare.outputs.tag }}" release-artifacts/* \
-            --target "${{ needs.prepare.outputs.sha }}" \
-            --title "${{ needs.prepare.outputs.tag }}" \
+          gh release create "$VERSION" release-artifacts/* \
+            --target "${{ github.event.workflow_run.head_sha }}" \
             --latest \
             --generate-notes
+
+      - name: Update tap
+        uses: PeronGH/homebrew-tap@main
+        with:
+          package: sub2sing
+          deploy-key: ${{ secrets.TAP_DEPLOY_KEY }}
